@@ -21,7 +21,7 @@ inclusion: always
 2. **バーディーフリップ**: 相手チームがバーディーを取ったら自チームのスコアが反転（45→54）
 3. **差分ポイント**: |TeamA_Score - TeamB_Score| が基本ポイント
 4. **プッシュ倍率**: プッシュ宣言人数に応じて `2 × totalPushCount` 倍（0人なら1倍）
-5. **キャリーオーバー**: 引き分けで次ホールが +2倍（x1→x2→x4→x6...）
+5. **キャリーオーバー**: 引き分けなら、そのホールの倍率（プッシュ + 持ち越し + イーグル）+ 2 を次のホールへ持ち越す（画面表記は「持ち越し」）
 6. **最終計算**: `FinalPoint = Diff × effectiveMultiplier`。プッシュとキャリーオーバーが両方ある場合、`effectiveMultiplier = PushMultiplier + CarryOverMultiplier`
 
 ## 現状フェーズ

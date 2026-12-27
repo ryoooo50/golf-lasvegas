@@ -24,9 +24,14 @@ export default function HomeScreen() {
   useEffect(() => {
     if (!user || isGuest) return;
     claimLegacyLocalData(user.id);
-    loadCloudRounds();
     void useSharedRoundsStore.getState().loadSharedRounds(user.id);
-  }, [user, isGuest, claimLegacyLocalData, loadCloudRounds]);
+  }, [user, isGuest, claimLegacyLocalData]);
+
+  // ログイン時と開始画面に戻るたびに、他の端末での変更を反映する
+  const isMenu = gameStatus === 'menu';
+  useEffect(() => {
+    if (user && !isGuest) void loadCloudRounds();
+  }, [user, isGuest, isMenu, loadCloudRounds]);
 
   if (isLoading) {
     return (

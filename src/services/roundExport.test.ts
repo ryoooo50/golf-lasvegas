@@ -34,6 +34,7 @@ const round: RoundResult = {
         pushRecoveryOnBirdie: 1,
         pushRecoveryOnEagle: 2,
         nearPinRate: 0,
+        rankingBasis: 'net',
     },
     draftHole: null,
     updatedAt: '2026-08-31T00:00:00.000Z',

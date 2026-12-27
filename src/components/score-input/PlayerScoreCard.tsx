@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from 'react';
+import React from 'react';
 import { useTranslation } from 'react-i18next';
 import { StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { Player, PlayerId } from '../../types';
@@ -9,13 +9,11 @@ interface PlayerScoreCardProps {
     player: Player;
     team: 'A' | 'B';
     score: number | undefined;
-    isBirdie: boolean;
     pushCount: number;
     par: number | null;
     totalScore: number;
     remainingPush: number;
     onScoreChange: (id: PlayerId, value: number | undefined) => void;
-    onBirdieToggle: (id: PlayerId, value: boolean) => void;
     onPushCycle: (id: PlayerId) => void;
     onTeamToggle: (id: PlayerId, team: 'A' | 'B') => void;
     onNamePress: (id: PlayerId, name: string) => void;
@@ -23,8 +21,8 @@ interface PlayerScoreCardProps {
 }
 
 export function PlayerScoreCard({
-    player, team, score, isBirdie, pushCount, par,
-    totalScore, remainingPush, onScoreChange, onBirdieToggle, onPushCycle,
+    player, team, score, pushCount, par,
+    totalScore, remainingPush, onScoreChange, onPushCycle,
     onTeamToggle, onNamePress, onParRequired,
 }: PlayerScoreCardProps) {
     const { t, i18n } = useTranslation();
@@ -43,18 +41,6 @@ export function PlayerScoreCard({
     const isNetAdjusted = netScore !== undefined && netScore !== score;
     const isAutoEagle = par !== null && netScore !== undefined && netScore <= par - 2;
     const isAutoBirdie = par !== null && netScore !== undefined && netScore === par - 1;
-
-    const isAutoRef = useRef(false);
-    useEffect(() => {
-        if (par !== null && netScore !== undefined) {
-            const autoVal = netScore < par;
-            if (autoVal !== isBirdie && !isAutoRef.current) {
-                isAutoRef.current = true;
-                onBirdieToggle(player.id, autoVal);
-                isAutoRef.current = false;
-            }
-        }
-    }, [netScore, par, isBirdie, onBirdieToggle, player.id]);
 
     const initials = player.name.slice(0, 2).toUpperCase();
 

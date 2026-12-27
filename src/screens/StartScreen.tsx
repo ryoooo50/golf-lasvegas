@@ -9,11 +9,12 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import { HandicapDialog } from "../components/shared/HandicapDialog";
 import { NearPinRateSelector } from "../components/shared/NearPinRateSelector";
 import { PlayerNamesForm } from "../components/shared/PlayerNamesForm";
+import { RankingBasisSelector } from "../components/shared/RankingBasisSelector";
 import { SyncStatusBanner } from "../components/shared/SyncStatusBanner";
 import { useAuthStore } from "../store/authStore";
 import { useGameStore } from "../store/gameStore";
 import { C } from "../theme/colors";
-import { Player, PlayerHandicap } from "../types";
+import { PlayerHandicap, RankingBasis } from "../types";
 
 const DEFAULT_PLAYER_NAMES = ["Player 1", "Player 2", "Player 3", "Player 4"];
 // app.json の version
@@ -22,7 +23,7 @@ const APP_VERSION = Constants.expoConfig?.version ?? "";
 export const StartScreen = () => {
   const router = useRouter();
   const {
-    startGame, updateSettings, updatePlayerName, setPlayerHandicap, settings, players,
+    startGame, updateSettings, settings, players,
     savedRounds, resumeRound, resetGame, playerProfiles, togglePlayerFavorite,
   } = useGameStore();
   const { signOut, user, isGuest } = useAuthStore();
@@ -37,6 +38,7 @@ export const StartScreen = () => {
   const [memo, setMemo] = useState(settings.memo ?? "");
   const [rate, setRate] = useState((settings.rate ?? 10).toString());
   const [nearPinRate, setNearPinRate] = useState(settings.nearPinRate ?? 0);
+  const [rankingBasis, setRankingBasis] = useState<RankingBasis>(settings.rankingBasis ?? "net");
   const [playerCount, setPlayerCount] = useState<3 | 4>(
     settings.playerCount ?? 4,
   );
@@ -55,7 +57,8 @@ export const StartScreen = () => {
     players[0]?.name ?? DEFAULT_PLAYER_NAMES[0],
     players[1]?.name ?? DEFAULT_PLAYER_NAMES[1],
     players[2]?.name ?? DEFAULT_PLAYER_NAMES[2],
-    players[3]?.name ?? DEFAULT_PLAYER_NAMES[3],
+    // 直前が3人のラウンドなら4人目はボギーくんなので、名前を引き継がない
+    players[3] && players[3].type !== "bogey_kun" ? players[3].name : DEFAULT_PLAYER_NAMES[3],
   ]);
 
   const [handicaps, setHandicaps] = useState<(PlayerHandicap | undefined)[]>(
@@ -79,26 +82,6 @@ export const StartScreen = () => {
     });
   };
 
-  const buildPlayers = (): Player[] => {
-    const base: Player[] = Array.from({ length: 4 }, (_, i) => ({
-      id: `p${i + 1}`,
-      name: playerNames[i] || DEFAULT_PLAYER_NAMES[i],
-      type: "real" as const,
-      pushUsageCount: { front9: 0, back9: 0 },
-    }));
-
-    if (playerCount === 3) {
-      base[3] = {
-        id: "p4",
-        name: "ボギーくん",
-        type: "bogey_kun",
-        pushUsageCount: { front9: 0, back9: 0 },
-      };
-    }
-
-    return base;
-  };
-
   const handleStart = () => {
     const parsedRate = parseInt(rate, 10);
 
@@ -109,6 +92,7 @@ export const StartScreen = () => {
       memo,
       rate: isNaN(parsedRate) ? 10 : parsedRate,
       nearPinRate,
+      rankingBasis,
       maxPushCountPerHalf: pushLimit,
       playerCount,
       roundLength,
@@ -116,17 +100,13 @@ export const StartScreen = () => {
       pushRecoveryOnEagle,
     });
 
-    // Apply player names directly via store
-    const newPlayers = buildPlayers();
-    newPlayers.forEach((p, i) => {
-      if (players[i]) {
-        updatePlayerName(players[i].id, p.name);
-        setPlayerHandicap(players[i].id, p.type === "bogey_kun" ? undefined : handicaps[i]);
-      }
-    });
-
-    const startHole = startCourse === "OUT" ? 1 : 10;
-    startGame(startHole);
+    startGame(
+      startCourse === "OUT" ? 1 : 10,
+      Array.from({ length: playerCount }, (_, i) => ({
+        name: playerNames[i].trim() || DEFAULT_PLAYER_NAMES[i],
+        handicap: handicaps[i],
+      })),
+    );
   };
 
   const applyPlayerProfile = (name: string) => {
@@ -376,6 +356,8 @@ export const StartScreen = () => {
               handicaps={handicaps}
               onHandicapPress={setEditingHandicapIndex}
             />
+
+            <RankingBasisSelector value={rankingBasis} onChange={setRankingBasis} />
 
             {visiblePlayerProfiles.length > 0 && (
               <View style={styles.profileSection}>

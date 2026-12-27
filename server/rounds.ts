@@ -10,6 +10,7 @@ const COLUMN_TYPES = {
     push_recovery_on_birdie: 'number',
     push_recovery_on_eagle: 'number',
     near_pin_rate: 'number',
+    ranking_basis: 'string',
     holes: 'json',
     total_points: 'json',
     status: 'string',
@@ -55,6 +56,9 @@ export function sanitizeRoundInput(body: unknown, { partial }: { partial: boolea
 
     if (values.has('status') && !['paused', 'completed'].includes(values.get('status') as string)) {
         throw new ValidationError('status must be paused or completed');
+    }
+    if (values.has('ranking_basis') && !['net', 'gross'].includes(values.get('ranking_basis') as string)) {
+        throw new ValidationError('ranking_basis must be net or gross');
     }
     if (!partial) {
         const missing = REQUIRED_ON_CREATE.filter(column => !values.has(column));

@@ -144,8 +144,8 @@ export function calculateHoleResult(params: CalculateHoleResultParams): HoleResu
         losingTeamIds.forEach(id => { pointsResult[id] = -finalPoints; });
     }
 
-    // 6. 次ホールの倍率: 引き分け時は総倍率（push+CO+eagle）を全て持ち越し+2
-    //    例: ×4のホールが引き分け → 4+2=×6
+    // 6. 次ホールの倍率: 引き分け（持ち越し）なら、このホールの倍率（プッシュ + 持ち越し + イーグル）に+2
+    //    例: 1プッシュで引き分け → 2+2=×4
     const nextHoleMultiplier = isDraw ? pushMult + coMult + eagleMult + 2 : 1;
 
     // 7. 計算内訳の生成

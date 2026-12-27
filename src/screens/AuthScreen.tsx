@@ -13,7 +13,7 @@ type AuthMode = 'login' | 'signup';
 const FEATURE_PILLS: { icon: keyof typeof Ionicons.glyphMap; label: string }[] = [
     { icon: 'trending-up-outline', label: 'バーディーFLIP' },
     { icon: 'swap-horizontal-outline', label: 'PUSH倍率' },
-    { icon: 'time-outline', label: 'CARRY OVER' },
+    { icon: 'time-outline', label: '持ち越し' },
 ];
 
 interface AuthScreenProps {
@@ -68,7 +68,7 @@ export const AuthScreen = ({ message, allowGuest = true }: AuthScreenProps) => {
 
                     <Text style={styles.hero}>ラスベガス集計アプリ</Text>
                     <Text style={styles.heroSub}>
-                        バーディーフリップ、プッシュ倍率、キャリーオーバー。{'\n'}複雑な計算は全部おまかせ。
+                        バーディーフリップ、プッシュ倍率、持ち越し。{'\n'}複雑な計算は全部おまかせ。
                     </Text>
 
                     <View style={styles.pillRow}>

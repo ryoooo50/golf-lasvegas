@@ -8,8 +8,11 @@ import { useAuthStore } from './authStore';
 import { GameState, HoleDraft, HoleResult, PendingCloudSave, Player, PlayerHandicap, PlayerId, PlayerProfile, RoundResult, RoundStatus, SaveRoundResult, ScoreInput } from '../types';
 import { calculateHoleResult } from '../utils/golfLogic';
 import { hasHandicap } from '../utils/handicap';
-import { getRoundHoleSequence } from '../utils/holeSequence';
+import { HoleInputPatch, packDrafts, patchHoleInput, recommendedRanking, unpackDrafts } from '../utils/holeInput';
+import { getRoundHoleSequence, nextUnrecordedHole } from '../utils/holeSequence';
+import { mergeCloudRounds } from '../utils/mergeCloudRounds';
 import { isNearPinHole } from '../utils/nearPin';
+import { availablePushAt } from '../utils/push';
 import { recalculateHistory } from '../utils/recalculateHistory';
 import { computeRankingForHole } from '../utils/teamRanking';
 import { BOGEY_KUN_ID, computeTeamPairs, findSoloPlayer } from '../utils/threePlayerMode';
@@ -21,19 +24,6 @@ const BOGEY_KUN_PLAYER: Player = {
     type: 'bogey_kun',
     pushUsageCount: { front9: 0, back9: 0 },
 };
-
-/**
- * プッシュ残り回数を返す。
- * 残り = pushLimit + pushBonus[id] - pushUsed[id]
- */
-function getRemainingPush(
-    id: PlayerId,
-    pushLimit: number,
-    pushUsed: Record<PlayerId, number>,
-    pushBonus: Record<PlayerId, number>,
-): number {
-    return pushLimit + (pushBonus[id] ?? 0) - (pushUsed[id] ?? 0);
-}
 
 function createLocalId(prefix: string): string {
     return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2)}`;
@@ -67,6 +57,7 @@ function buildRoundSaveData(
         push_recovery_on_birdie: settings.pushRecoveryOnBirdie,
         push_recovery_on_eagle: settings.pushRecoveryOnEagle,
         near_pin_rate: settings.nearPinRate,
+        ranking_basis: settings.rankingBasis,
         holes: history,
         total_points: totalPoints,
         status,
@@ -112,116 +103,25 @@ function updatePlayerProfiles(profiles: PlayerProfile[], names: string[], ownerI
     return next.sort((a, b) => Number(b.isFavorite) - Number(a.isFavorite) || b.useCount - a.useCount || b.lastUsedAt.localeCompare(a.lastUsedAt));
 }
 
-function rebuildPushStateFromHistory(
-    players: Player[],
-    history: HoleResult[],
-    settings: GameState['settings'],
-): {
-    players: Player[];
-    pushUsed: Record<PlayerId, number>;
-    pushBonus: Record<PlayerId, number>;
-    pushUsedFront9: Record<PlayerId, number>;
-    pushBonusFront9: Record<PlayerId, number>;
-} {
-    const sortedHistory = [...history].sort((a, b) => a.holeNumber - b.holeNumber);
-    let pushUsed: Record<PlayerId, number> = {};
-    let pushBonus: Record<PlayerId, number> = {};
-    let pushUsedFront9: Record<PlayerId, number> = {};
-    let pushBonusFront9: Record<PlayerId, number> = {};
+type RoundProgress = Pick<GameState, 'startHole' | 'settings'>;
 
-    const rebuiltPlayers = players.map(p => ({
-        ...p,
-        pushUsageCount: { front9: 0, back9: 0 },
-    }));
+const sequenceOf = ({ startHole, settings }: RoundProgress) => getRoundHoleSequence(startHole, settings.roundLength);
 
-    for (const p of rebuiltPlayers) {
-        pushUsed[p.id] = 0;
-        pushBonus[p.id] = 0;
-        pushUsedFront9[p.id] = 0;
-        pushBonusFront9[p.id] = 0;
-    }
-
-    for (const hole of sortedHistory) {
-        const isFront9 = hole.holeNumber <= 9;
-        for (const id of [...hole.teamA_Ids, ...hole.teamB_Ids]) {
-            const used = hole.scores[id]?.pushCount ?? 0;
-            pushUsed[id] = (pushUsed[id] ?? 0) + used;
-
-            const playerIndex = rebuiltPlayers.findIndex(p => p.id === id);
-            if (playerIndex >= 0 && used > 0) {
-                const player = rebuiltPlayers[playerIndex];
-                rebuiltPlayers[playerIndex] = {
-                    ...player,
-                    pushUsageCount: {
-                        front9: isFront9 ? player.pushUsageCount.front9 + used : player.pushUsageCount.front9,
-                        back9: !isFront9 ? player.pushUsageCount.back9 + used : player.pushUsageCount.back9,
-                    },
-                };
-            }
-        }
-
-        for (const id of [...hole.teamA_Ids, ...hole.teamB_Ids]) {
-            if (id === BOGEY_KUN_ID) continue;
-            const score = hole.scores[id];
-            if (score?.isEagle) {
-                pushBonus[id] = (pushBonus[id] ?? 0) + settings.pushRecoveryOnEagle;
-            } else if (score?.isBirdie) {
-                pushBonus[id] = (pushBonus[id] ?? 0) + settings.pushRecoveryOnBirdie;
-            }
-        }
-
-        if (hole.holeNumber === 9) {
-            // 前半終了時点のスナップショットを保存してからリセット
-            pushUsedFront9 = { ...pushUsed };
-            pushBonusFront9 = { ...pushBonus };
-            pushUsed = Object.fromEntries(Object.keys(pushUsed).map(id => [id, 0]));
-            pushBonus = Object.fromEntries(Object.keys(pushBonus).map(id => [id, 0]));
-        }
-    }
-
-    return { players: rebuiltPlayers, pushUsed, pushBonus, pushUsedFront9, pushBonusFront9 };
+/** 指定ホールに持ち越されている倍率。直前ホールが未入力なら持ち越しなし */
+function carryMultiplierAt(history: HoleResult[], sequence: number[], holeNumber: number): number {
+    const index = sequence.indexOf(holeNumber);
+    const previous = index > 0 ? history.find(h => h.holeNumber === sequence[index - 1]) : undefined;
+    return previous?.nextHoleMultiplier ?? 1;
 }
 
-function buildPushStateForHoleHalf(
-    players: Player[],
-    history: HoleResult[],
-    settings: GameState['settings'],
-    holeNumber: number,
-): {
-    pushUsed: Record<PlayerId, number>;
-    pushBonus: Record<PlayerId, number>;
-} {
-    const isFront9 = holeNumber <= 9;
-    const pushUsed: Record<PlayerId, number> = {};
-    const pushBonus: Record<PlayerId, number> = {};
-
-    for (const p of players) {
-        pushUsed[p.id] = 0;
-        pushBonus[p.id] = 0;
-    }
-
-    const halfHistory = history
-        .filter(h => h.holeNumber !== holeNumber && (isFront9 ? h.holeNumber <= 9 : h.holeNumber >= 10))
-        .sort((a, b) => a.holeNumber - b.holeNumber);
-
-    for (const hole of halfHistory) {
-        for (const id of [...hole.teamA_Ids, ...hole.teamB_Ids]) {
-            pushUsed[id] = (pushUsed[id] ?? 0) + (hole.scores[id]?.pushCount ?? 0);
-        }
-
-        for (const id of [...hole.teamA_Ids, ...hole.teamB_Ids]) {
-            if (id === BOGEY_KUN_ID) continue;
-            const score = hole.scores[id];
-            if (score?.isEagle) {
-                pushBonus[id] = (pushBonus[id] ?? 0) + settings.pushRecoveryOnEagle;
-            } else if (score?.isBirdie) {
-                pushBonus[id] = (pushBonus[id] ?? 0) + settings.pushRecoveryOnBirdie;
-            }
-        }
-    }
-
-    return { pushUsed, pushBonus };
+function withoutDraft(drafts: GameState['drafts'], holeNumber: number): GameState['drafts'] {
+    return Object.fromEntries(Object.entries(drafts).filter(([key]) => Number(key) !== holeNumber));
 }
+
+// server/rounds.ts の listRounds の上限と同じ値
+const CLOUD_LIST_LIMIT = 500;
+
+const DEFAULT_PUSH_USAGE = { front9: 0, back9: 0 };
 
 // 旧 Supabase のユーザー ID は UUID。Better Auth の ID は UUID 形式ではない。
 const LEGACY_SUPABASE_USER_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -231,6 +131,11 @@ function isLegacyOwner(ownerId: string | undefined, userId: string): boolean {
 }
 
 // ─── アクション型定義 ──────────────────────────────────────────────────
+export interface PlayerSetup {
+    name: string;
+    handicap?: PlayerHandicap;
+}
+
 interface GameActions {
     addPlayer: (name: string) => void;
     rememberPlayerProfiles: (names: string[]) => void;
@@ -239,18 +144,8 @@ interface GameActions {
     setLanguage: (lang: 'en' | 'ja') => void;
 
     /**
-     * ホールを確定する。
-     * 以下の順序で処理する:
-     *  1. スコアキャップ(9)
-     *  2. イーグル/バーディー判定
-     *  3. フリップ処理
-     *  4. 倍率計算
-     *  5. ポイント計算（3人モード時はソロ×2）
-     *  6. COLevel 更新
-     *  7. プッシュカウント更新・バーディー復活ボーナス付与
-     *  8. ハーフ切り替え(9→10)時のプッシュリセット
-     *  9. 次ホールのランク付け
-     * 10. AsyncStorage に保存
+     * ホールを確定し、以降のホールをプレー順に計算し直す。
+     * 新しく入力した場合は次の未入力ホールへ、記録済みホールの修正なら元のホールへ移る。
      */
     completeHole: (input: {
         par: number;
@@ -277,15 +172,19 @@ interface GameActions {
     getPlayerTotalScore: (id: PlayerId) => number;
 
     /**
-     * 指定プレイヤーのプッシュ残り回数を返す。
+     * 現在のホールで使えるプッシュの上限を返す（このホールで使う分を含む）。
      * bogey_kun は常に 0 を返す。
      */
     getRemainingPushForPlayer: (id: PlayerId) => number;
 
+    /** ホールを移動する。未入力ホールの入力途中は残し、記録済みホールの未確定の変更は破棄する */
     goToHole: (holeNumber: number) => void;
     resetHole: (holeNumber: number) => void;
-    startGame: (startHole: 1 | 10) => void;
-    saveDraft: (draft: HoleDraft | null) => void;
+    /** setups を渡すと、その内容でプレイヤーを作り直す（前のラウンドのプレイヤーを引きずらない） */
+    startGame: (startHole: 1 | 10, setups?: PlayerSetup[]) => void;
+    updateHoleInput: (holeNumber: number, patch: HoleInputPatch) => void;
+    /** 入力途中の内容を取り消す。パーだけは残す */
+    clearHoleInput: (holeNumber: number) => void;
     saveCurrentRound: (status?: RoundStatus) => Promise<SaveRoundResult>;
     pauseCurrentRound: () => Promise<SaveRoundResult>;
     finishCurrentRound: () => Promise<SaveRoundResult>;
@@ -315,7 +214,8 @@ export const INITIAL_STATE: Omit<GameState, 'players'> & { players: Player[] } =
     players: DEFAULT_PLAYERS,
     currentHole: 1,
     startHole: 1,
-    draftHole: null,
+    drafts: {},
+    returnHole: null,
     activeRoundId: null,
     history: [],
     gameStatus: 'menu',
@@ -332,18 +232,17 @@ export const INITIAL_STATE: Omit<GameState, 'players'> & { players: Player[] } =
         pushRecoveryOnBirdie: 1,
         pushRecoveryOnEagle: 2,
         nearPinRate: 0,
+        rankingBasis: 'net',
     },
     savedRounds: [],
     playerProfiles: [],
     pendingCloudSaves: [],
     nextHoleMultiplier: 1,
     playerRanking: [],
-    pushUsed: {},
-    pushBonus: {},
-    pushUsedFront9: {},
-    pushBonusFront9: {},
     cloudRoundId: null,
 };
+
+let pendingSync: Promise<void> | null = null;
 
 // ─── ストア作成 ───────────────────────────────────────────────────────
 export const useGameStore = create<GameStore>()(
@@ -406,7 +305,7 @@ export const useGameStore = create<GameStore>()(
 
                 // --- 1. 入力を履歴に反映し、このホール以降をプレー順に計算し直す ---
                 // （過去ホールの修正でキャリーオーバーが変わると後続ホールの倍率・ポイントも変わる）
-                const sequence = getRoundHoleSequence(state.startHole, settings.roundLength);
+                const sequence = sequenceOf(state);
                 const entered = calculateHoleResult({
                     holeNumber,
                     par,
@@ -423,35 +322,25 @@ export const useGameStore = create<GameStore>()(
                     sequence,
                     settings.playerCount,
                 );
-                const result = newHistory.find(h => h.holeNumber === holeNumber) ?? entered;
 
-                // --- 2. 履歴からプッシュ使用回数とボーナスを再構築 ---
-                const rebuiltPushState = rebuildPushStateFromHistory(players, newHistory, settings);
-
-                // --- 3. ゲーム終了判定 ---
-                const completedHoleNumbers = new Set(newHistory.map(h => h.holeNumber));
-                const isGameOver = sequence.every(n => completedHoleNumbers.has(n));
-                const sequenceIndex = sequence.indexOf(holeNumber);
-                const nextHole = isGameOver
-                    ? holeNumber
-                    : sequence[Math.min(sequenceIndex + 1, sequence.length - 1)] ?? holeNumber;
-                const nextStatus: GameState['gameStatus'] = isGameOver ? 'finished' : 'playing';
-
-                // --- 4. 次ホールのランク付け（前ホールの打数順。ボギーくんも打数で並べる）。保存・表示用 ---
-                const fullRanking = computeRankingForHole(players.map(p => p.id), sequence, newHistory, nextHole);
+                // --- 2. 次に開くホールを決める ---
+                const { returnHole } = state;
+                const canReturn = returnHole !== null && !newHistory.some(h => h.holeNumber === returnHole);
+                const nextUnrecorded = nextUnrecordedHole(sequence, newHistory, holeNumber);
+                const isGameOver = nextUnrecorded === null;
+                const nextHole = canReturn ? returnHole : nextUnrecorded ?? holeNumber;
 
                 set({
                     history: newHistory,
-                    players: rebuiltPushState.players,
                     currentHole: nextHole,
-                    gameStatus: nextStatus,
-                    draftHole: null,
-                    nextHoleMultiplier: result.nextHoleMultiplier,
-                    playerRanking: fullRanking,
-                    pushUsed: rebuiltPushState.pushUsed,
-                    pushBonus: rebuiltPushState.pushBonus,
-                    pushUsedFront9: rebuiltPushState.pushUsedFront9,
-                    pushBonusFront9: rebuiltPushState.pushBonusFront9,
+                    returnHole: null,
+                    gameStatus: isGameOver ? 'finished' : 'playing',
+                    drafts: withoutDraft(state.drafts, holeNumber),
+                    nextHoleMultiplier: carryMultiplierAt(newHistory, sequence, nextHole),
+                    // 順位は履歴から毎回求める。ここで残すのは保存用
+                    playerRanking: computeRankingForHole(
+                        players.map(p => p.id), sequence, newHistory, nextHole, settings.rankingBasis,
+                    ),
                 });
             },
 
@@ -467,7 +356,6 @@ export const useGameStore = create<GameStore>()(
                     playerProfiles,
                     cloudRoundId: null,
                     activeRoundId: null,
-                    draftHole: null,
                     players: DEFAULT_PLAYERS.map(p => ({
                         ...p,
                         pushUsageCount: { front9: 0, back9: 0 },
@@ -491,7 +379,7 @@ export const useGameStore = create<GameStore>()(
 
             // ── 推奨チームペア取得 ────────────────────────────────────
             getRecommendedPairs: (holeNumber) => {
-                const { players, history, settings, startHole } = get();
+                const { players } = get();
 
                 // 実プレイヤーのみでランキング構築
                 const realPlayers = players.filter(p => p.type !== 'bogey_kun');
@@ -505,9 +393,8 @@ export const useGameStore = create<GameStore>()(
                 }
 
                 // 3人モードでは players の末尾にボギーくんがいるため、初ホールは4番手、
-                // 以降は前ホールの打数（par+1）で実プレイヤーと一緒に並べる
-                const sequence = getRoundHoleSequence(startHole, settings.roundLength);
-                const fullRanking = computeRankingForHole(players.map(p => p.id), sequence, history, holeNumber);
+                // 以降は前ホールのスコア（par+1）で実プレイヤーと一緒に並べる
+                const fullRanking = recommendedRanking(get(), holeNumber);
 
                 if (fullRanking.length < 4) {
                     return {
@@ -527,72 +414,78 @@ export const useGameStore = create<GameStore>()(
 
             // ── プッシュ残り回数取得 ─────────────────────────────────
             getRemainingPushForPlayer: (id) => {
-                if (id === BOGEY_KUN_ID) return 0;
-                const { players, settings, currentHole, history } = get();
-                const { pushUsed, pushBonus } = buildPushStateForHoleHalf(players, history, settings, currentHole);
-                return getRemainingPush(id, settings.maxPushCountPerHalf, pushUsed, pushBonus);
+                const state = get();
+                return availablePushAt(
+                    { history: state.history, sequence: sequenceOf(state), settings: state.settings },
+                    id,
+                    state.currentHole,
+                );
             },
 
             // ── ホールリセット ───────────────────────────────────────
             resetHole: (holeNumber) => {
-                const { history, players, settings, startHole } = get();
-                const sequence = getRoundHoleSequence(startHole, settings.roundLength);
+                const state = get();
+                const sequence = sequenceOf(state);
                 const newHistory = recalculateHistory(
-                    history.filter(h => h.holeNumber !== holeNumber),
+                    state.history.filter(h => h.holeNumber !== holeNumber),
                     sequence,
-                    settings.playerCount,
+                    state.settings.playerCount,
                 );
-                const rebuiltPushState = rebuildPushStateFromHistory(players, newHistory, settings);
-
-                const holeIndex = sequence.indexOf(holeNumber);
-                const previousHole = holeIndex > 0 ? sequence[holeIndex - 1] : null;
-                const prevResult = previousHole ? newHistory.find(h => h.holeNumber === previousHole) : undefined;
-                const restoredMultiplier = prevResult ? prevResult.nextHoleMultiplier : 1;
-
                 set({
                     history: newHistory,
-                    players: rebuiltPushState.players,
-                    pushUsed: rebuiltPushState.pushUsed,
-                    pushBonus: rebuiltPushState.pushBonus,
-                    pushUsedFront9: rebuiltPushState.pushUsedFront9,
-                    pushBonusFront9: rebuiltPushState.pushBonusFront9,
-                    nextHoleMultiplier: restoredMultiplier,
+                    drafts: withoutDraft(state.drafts, holeNumber),
+                    nextHoleMultiplier: carryMultiplierAt(newHistory, sequence, state.currentHole),
                 });
             },
 
             // ── ホール移動 ───────────────────────────────────────────
             goToHole: (holeNumber) => {
-                const { history, startHole, settings } = get();
-                const sequence = getRoundHoleSequence(startHole, settings.roundLength);
-                const holeIndex = sequence.indexOf(holeNumber);
-                const previousHole = holeIndex > 0 ? sequence[holeIndex - 1] : null;
-                const prevResult = previousHole ? history.find(h => h.holeNumber === previousHole) : undefined;
-                const restoredMultiplier = prevResult ? prevResult.nextHoleMultiplier : 1;
-                set({ currentHole: holeNumber, nextHoleMultiplier: restoredMultiplier, draftHole: null });
+                const state = get();
+                const { history, currentHole, drafts } = state;
+                if (holeNumber === currentHole) return;
+                const isRecorded = (n: number) => history.some(h => h.holeNumber === n);
+                const origin = isRecorded(currentHole) ? state.returnHole : currentHole;
+                set({
+                    currentHole: holeNumber,
+                    returnHole: isRecorded(holeNumber) ? origin : null,
+                    drafts: isRecorded(currentHole) ? withoutDraft(drafts, currentHole) : drafts,
+                    nextHoleMultiplier: carryMultiplierAt(history, sequenceOf(state), holeNumber),
+                });
             },
 
+            // ── ホール入力 ───────────────────────────────────────────
+            updateHoleInput: (holeNumber, patch) => set(state => ({
+                drafts: { ...state.drafts, [holeNumber]: patchHoleInput(state, holeNumber, patch) },
+            })),
+
+            clearHoleInput: (holeNumber) => set(state => {
+                const drafts = withoutDraft(state.drafts, holeNumber);
+                const par = state.drafts[holeNumber]?.par ?? null;
+                if (par === null) return { drafts };
+                return { drafts: { ...drafts, [holeNumber]: patchHoleInput({ ...state, drafts }, holeNumber, { par }) } };
+            }),
+
             // ── ゲーム開始 ───────────────────────────────────────────
-            startGame: (startHole) => {
+            startGame: (startHole, setups) => {
                 const { players: currentPlayers, settings: currentSettings, savedRounds, pendingCloudSaves, playerProfiles } = get();
 
-                // 実プレイヤーのみ（bogey_kun は startGame 時は含めない）
-                const realPlayerLimit = currentSettings.playerCount === 3 ? 3 : 4;
-                const realPlayers = currentPlayers
-                    .filter(p => p.type !== 'bogey_kun')
-                    .slice(0, realPlayerLimit)
-                    .map(p => ({ ...p, type: 'real' as const, pushUsageCount: { front9: 0, back9: 0 } }));
+                // 直前が3人のラウンドだと実プレイヤーは3人しか残っていないので、足りない分は初期値で補う
+                const existing = currentPlayers.filter(p => p.type !== 'bogey_kun');
+                const candidates: Player[] = setups
+                    ? DEFAULT_PLAYERS.map((p, i) => ({
+                        ...p,
+                        name: setups[i]?.name ?? p.name,
+                        handicap: hasHandicap(setups[i]?.handicap) ? setups[i].handicap : undefined,
+                    }))
+                    : [...existing, ...DEFAULT_PLAYERS.filter(p => !existing.some(e => e.id === p.id))];
+                const realPlayers = candidates
+                    .slice(0, currentSettings.playerCount)
+                    .map(p => ({ ...p, type: 'real' as const, pushUsageCount: { ...DEFAULT_PUSH_USAGE } }));
 
                 // 3人モード時: bogey_kun を追加
                 const gamePlayers: Player[] = currentSettings.playerCount === 3
                     ? [...realPlayers, { ...BOGEY_KUN_PLAYER }]
                     : realPlayers;
-
-                const initialPushUsed: Record<PlayerId, number> = {};
-                const initialPushBonus: Record<PlayerId, number> = {};
-                for (const p of gamePlayers) {
-                    initialPushUsed[p.id] = 0;
-                    initialPushBonus[p.id] = 0;
-                }
 
                 set({
                     ...INITIAL_STATE,
@@ -611,13 +504,6 @@ export const useGameStore = create<GameStore>()(
                     currentHole: startHole,
                     startHole,
                     gameStatus: 'playing',
-                    draftHole: null,
-                    activeRoundId: null,
-                    playerRanking: [],
-                    pushUsed: initialPushUsed,
-                    pushBonus: initialPushBonus,
-                    pushUsedFront9: {},
-                    pushBonusFront9: {},
                 });
             },
 
@@ -628,15 +514,14 @@ export const useGameStore = create<GameStore>()(
                 }));
             },
 
-            saveDraft: (draft) => set({ draftHole: draft }),
-
             // ── ラウンド保存 ─────────────────────────────────────────
             saveCurrentRound: async (status = 'completed') => {
                 const {
                     history, players, settings, savedRounds, getPlayerTotalScore,
-                    cloudRoundId, activeRoundId, currentHole, startHole, draftHole, playerRanking,
+                    cloudRoundId, activeRoundId, currentHole, startHole, drafts, playerRanking,
                 } = get();
 
+                const draftHole = status === 'paused' ? packDrafts(drafts, currentHole) : null;
                 const finalScores: Record<PlayerId, number> = {};
                 players.forEach(p => {
                     finalScores[p.id] = getPlayerTotalScore(p.id);
@@ -662,7 +547,7 @@ export const useGameStore = create<GameStore>()(
                     startHole,
                     roundLength: settings.roundLength,
                     settings: { ...settings },
-                    draftHole: status === 'paused' ? draftHole : null,
+                    draftHole,
                     updatedAt: now,
                     ownerId: authUser?.id ?? 'guest',
                     playerRanking,
@@ -681,7 +566,7 @@ export const useGameStore = create<GameStore>()(
 
                 const roundData = buildRoundSaveData(
                     players, settings, history, finalScores, status, currentHole, startHole,
-                    status === 'paused' ? draftHole : null,
+                    draftHole,
                     playerRanking,
                 );
 
@@ -733,7 +618,7 @@ export const useGameStore = create<GameStore>()(
 
             finishCurrentRound: async () => {
                 const result = await get().saveCurrentRound('completed');
-                set({ gameStatus: 'menu', draftHole: null, activeRoundId: null, cloudRoundId: null });
+                set({ gameStatus: 'menu', drafts: {}, returnHole: null, activeRoundId: null, cloudRoundId: null });
                 return result;
             },
 
@@ -780,40 +665,45 @@ export const useGameStore = create<GameStore>()(
             },
 
             // ── 保留中クラウド同期 ────────────────────────────────
-            syncPendingCloudSaves: async () => {
-                const authUser = useAuthStore.getState().user;
-                if (!authUser) return;
+            syncPendingCloudSaves: () => {
+                // 同時に2回走ると、未送信の新規ラウンドが二重に作られる
+                const run = async () => {
+                    const authUser = useAuthStore.getState().user;
+                    if (!authUser) return;
 
-                const pendingItems = get().pendingCloudSaves.filter(p => p.userId === authUser.id);
-                for (const item of pendingItems) {
-                    try {
-                        if (item.operation === 'delete') {
-                            if (item.cloudRoundId) await cloudSave.deleteRound(item.cloudRoundId);
-                            set((state) => ({
-                                pendingCloudSaves: state.pendingCloudSaves.filter(p => p.id !== item.id),
-                            }));
-                            continue;
+                    const pendingItems = get().pendingCloudSaves.filter(p => p.userId === authUser.id);
+                    for (const item of pendingItems) {
+                        try {
+                            if (item.operation === 'delete') {
+                                if (item.cloudRoundId) await cloudSave.deleteRound(item.cloudRoundId);
+                                set((state) => ({
+                                    pendingCloudSaves: state.pendingCloudSaves.filter(p => p.id !== item.id),
+                                }));
+                                continue;
+                            }
+
+                            if (!item.roundData) continue;
+                            const syncedCloudId = await cloudSave.upsertRound(authUser.id, item.cloudRoundId, item.roundData);
+
+                            set((state) => {
+                                // 進行中ラウンドの ID も追従させる（古い ID のままだと次回保存で重複作成される）
+                                const isActive = state.activeRoundId === item.localRoundId
+                                    || (item.cloudRoundId != null && state.cloudRoundId === item.cloudRoundId);
+                                return {
+                                    savedRounds: state.savedRounds.map(r => (
+                                        r.id === item.localRoundId ? { ...r, cloudId: syncedCloudId, id: syncedCloudId } : r
+                                    )),
+                                    pendingCloudSaves: state.pendingCloudSaves.filter(p => p.id !== item.id),
+                                    ...(isActive ? { activeRoundId: syncedCloudId, cloudRoundId: syncedCloudId } : {}),
+                                };
+                            });
+                        } catch {
+                            // Still offline or the API is unavailable. Keep the item queued.
                         }
-
-                        if (!item.roundData) continue;
-                        const syncedCloudId = await cloudSave.upsertRound(authUser.id, item.cloudRoundId, item.roundData);
-
-                        set((state) => {
-                            // 進行中ラウンドの ID も追従させる（古い ID のままだと次回保存で重複作成される）
-                            const isActive = state.activeRoundId === item.localRoundId
-                                || (item.cloudRoundId != null && state.cloudRoundId === item.cloudRoundId);
-                            return {
-                                savedRounds: state.savedRounds.map(r => (
-                                    r.id === item.localRoundId ? { ...r, cloudId: syncedCloudId, id: syncedCloudId } : r
-                                )),
-                                pendingCloudSaves: state.pendingCloudSaves.filter(p => p.id !== item.id),
-                                ...(isActive ? { activeRoundId: syncedCloudId, cloudRoundId: syncedCloudId } : {}),
-                            };
-                        });
-                    } catch {
-                        // Still offline or the API is unavailable. Keep the item queued.
                     }
-                }
+                };
+                pendingSync ??= run().finally(() => { pendingSync = null; });
+                return pendingSync;
             },
 
             claimLegacyLocalData: (userId) => {
@@ -862,14 +752,21 @@ export const useGameStore = create<GameStore>()(
 
                 try {
                     await get().syncPendingCloudSaves();
+                    const knownCloudIds = new Set(get().savedRounds.flatMap(r => (r.cloudId ? [r.cloudId] : [])));
                     const cloudRounds = await cloudSave.loadUserRounds(authUser.id);
-                    const mapped: RoundResult[] = cloudRounds.map((r) => toRoundResult(r, INITIAL_STATE.settings));
 
-                    // ローカル履歴とマージ（IDで重複排除）
-                    const { savedRounds } = get();
-                    const localIds = new Set(savedRounds.map(r => r.id));
-                    const newRounds = mapped.filter(r => !localIds.has(r.id));
-                    set({ savedRounds: [...newRounds, ...savedRounds] });
+                    const { savedRounds, pendingCloudSaves, activeRoundId, gameStatus } = get();
+                    set({
+                        savedRounds: mergeCloudRounds({
+                            local: savedRounds,
+                            cloud: cloudRounds.map(r => toRoundResult(r, INITIAL_STATE.settings)),
+                            pending: pendingCloudSaves,
+                            userId: authUser.id,
+                            knownCloudIds,
+                            activeRoundId: gameStatus === 'menu' ? null : activeRoundId,
+                            isCloudListComplete: cloudRounds.length < CLOUD_LIST_LIMIT,
+                        }),
+                    });
                 } catch {
                     // cloud load failure is non-fatal
                 }
@@ -886,30 +783,23 @@ export const useGameStore = create<GameStore>()(
                     matchName: round.name,
                     roundLength: round.roundLength ?? 18,
                 };
-                const sequence = getRoundHoleSequence(round.startHole ?? 1, settings.roundLength);
-                const currentIndex = sequence.indexOf(round.currentHole);
-                const previousHole = currentIndex > 0 ? sequence[currentIndex - 1] : null;
-                const previousResult = previousHole
-                    ? round.history.find(result => result.holeNumber === previousHole)
-                    : undefined;
-                const rebuiltPushState = rebuildPushStateFromHistory(round.players, round.history, settings);
+                const startHole = round.startHole ?? 1;
 
                 set({
-                    players: rebuiltPushState.players,
+                    players: round.players,
                     history: round.history,
                     currentHole: round.currentHole,
-                    startHole: round.startHole ?? 1,
+                    startHole,
                     gameStatus: 'playing',
-                    nextHoleMultiplier: previousResult?.nextHoleMultiplier ?? 1,
+                    nextHoleMultiplier: carryMultiplierAt(
+                        round.history, sequenceOf({ startHole, settings }), round.currentHole,
+                    ),
                     settings,
-                    draftHole: round.draftHole ?? null,
+                    drafts: unpackDrafts(round.draftHole),
+                    returnHole: null,
                     activeRoundId: round.id,
                     cloudRoundId: round.cloudId ?? null,
                     playerRanking: round.playerRanking ?? [],
-                    pushUsed: rebuiltPushState.pushUsed,
-                    pushBonus: rebuiltPushState.pushBonus,
-                    pushUsedFront9: rebuiltPushState.pushUsedFront9,
-                    pushBonusFront9: rebuiltPushState.pushBonusFront9,
                 });
             },
 
@@ -952,7 +842,8 @@ export const useGameStore = create<GameStore>()(
                 history: state.history,
                 gameStatus: state.gameStatus,
                 startHole: state.startHole,
-                draftHole: state.draftHole,
+                drafts: state.drafts,
+                returnHole: state.returnHole,
                 activeRoundId: state.activeRoundId,
                 settings: state.settings,
                 savedRounds: state.savedRounds,
@@ -960,10 +851,6 @@ export const useGameStore = create<GameStore>()(
                 pendingCloudSaves: state.pendingCloudSaves,
                 nextHoleMultiplier: state.nextHoleMultiplier,
                 playerRanking: state.playerRanking,
-                pushUsed: state.pushUsed,
-                pushBonus: state.pushBonus,
-                pushUsedFront9: state.pushUsedFront9,
-                pushBonusFront9: state.pushBonusFront9,
                 cloudRoundId: state.cloudRoundId,
             }),
             // 破損データのフォールバック
@@ -974,14 +861,12 @@ export const useGameStore = create<GameStore>()(
                 if (state) {
                     // 後方互換: 新フィールドが存在しない古いデータのマイグレーション
                     if (!state.playerRanking) state.playerRanking = [];
-                    if (!state.pushUsed) state.pushUsed = {};
-                    if (!state.pushBonus) state.pushBonus = {};
-                    if (!state.pushUsedFront9) state.pushUsedFront9 = {};
-                    if (!state.pushBonusFront9) state.pushBonusFront9 = {};
                     if (!state.pendingCloudSaves) state.pendingCloudSaves = [];
                     if (!state.playerProfiles) state.playerProfiles = [];
                     if (!state.startHole) state.startHole = 1;
-                    if (state.draftHole === undefined) state.draftHole = null;
+                    // 旧バージョンは入力途中のホールを1つだけ draftHole に持っていた
+                    const legacyDraft = (state as { draftHole?: HoleDraft | null }).draftHole;
+                    if (legacyDraft && Object.keys(state.drafts).length === 0) state.drafts = unpackDrafts(legacyDraft);
                     if (state.activeRoundId === undefined) state.activeRoundId = null;
                     if (state.cloudRoundId === undefined) state.cloudRoundId = null;
                     if (state.settings && !('playerCount' in state.settings)) {
@@ -994,6 +879,7 @@ export const useGameStore = create<GameStore>()(
                     if (state.settings && !('playedAt' in state.settings)) (state.settings as GameState['settings']).playedAt = '';
                     if (state.settings && !('memo' in state.settings)) (state.settings as GameState['settings']).memo = '';
                     if (state.settings && !('nearPinRate' in state.settings)) (state.settings as GameState['settings']).nearPinRate = 0;
+                    if (state.settings && !('rankingBasis' in state.settings)) (state.settings as GameState['settings']).rankingBasis = 'net';
                     state.savedRounds = (state.savedRounds ?? []).map(round => ({
                         ...round,
                         gameStatus: round.gameStatus === 'paused' ? 'paused' : 'completed',
@@ -1018,4 +904,4 @@ export const useGameStore = create<GameStore>()(
 );
 
 // ─── ユーティリティエクスポート ────────────────────────────────────
-export { BOGEY_KUN_ID, BOGEY_KUN_PLAYER, computeTeamPairs, findSoloPlayer, getRemainingPush, getRoundHoleSequence };
+export { BOGEY_KUN_ID, BOGEY_KUN_PLAYER, computeTeamPairs, findSoloPlayer, getRoundHoleSequence };

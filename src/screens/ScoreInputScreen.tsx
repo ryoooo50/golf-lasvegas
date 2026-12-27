@@ -7,9 +7,11 @@ import { Button, Dialog, Portal, Text, TextInput } from 'react-native-paper';
 import { HoleHeader } from '../components/score-input/HoleHeader';
 import { LivePreviewPanel } from '../components/score-input/LivePreviewPanel';
 import { NearPinSelector } from '../components/score-input/NearPinSelector';
+import { PairingReason } from '../components/score-input/PairingReason';
 import { ParSelectDialog } from '../components/score-input/ParSelectDialog';
 import { PlayerScoreCard } from '../components/score-input/PlayerScoreCard';
 import { ResultSummaryDialog } from '../components/score-input/ResultSummaryDialog';
+import { RoundNotice } from '../components/score-input/RoundNotice';
 import { BottomTabBar } from '../components/shared/BottomTabBar';
 import { HandicapDialog } from '../components/shared/HandicapDialog';
 import { SyncStatusBanner } from '../components/shared/SyncStatusBanner';
@@ -18,31 +20,28 @@ import { getRoundHoleSequence, useGameStore } from '../store/gameStore';
 import { HoleResult, Player, PlayerId, SaveRoundResult, ScoreInput } from '../types';
 import { confirmAction, notify } from '../utils/dialogs';
 import { calculateLivePreview } from '../utils/golfLogic';
-import { buildScoreInput, formatHandicap, grossScoreOf } from '../utils/handicap';
+import { buildScoreInput, formatHandicap } from '../utils/handicap';
+import { recommendedRanking, resolveHoleInput } from '../utils/holeInput';
+import { nextUnrecordedHole, skippedHoles } from '../utils/holeSequence';
 import { isNearPinHole, nearPinCarryOverBefore } from '../utils/nearPin';
+import { findPushOverages, PushOverage } from '../utils/push';
 
 export const ScoreInputScreen = () => {
     const router = useRouter();
+    const game = useGameStore();
     const {
         players, currentHole, nextHoleMultiplier, completeHole, settings,
-        getRecommendedPairs, getPlayerTotalScore, updatePlayerName, setPlayerHandicap,
-        getRemainingPushForPlayer, goToHole, resetHole, history,
-        saveDraft, pauseCurrentRound, startHole,
-    } = useGameStore();
+        getPlayerTotalScore, updatePlayerName, setPlayerHandicap,
+        getRemainingPushForPlayer, goToHole, resetHole, history, drafts, returnHole,
+        updateHoleInput, clearHoleInput, pauseCurrentRound, startHole,
+    } = game;
     const { t, i18n } = useTranslation();
     const language = i18n.language === 'en' ? 'en' : 'ja';
     const bgScrollRef = useRef<ScrollView>(null);
 
-    const [par, setPar] = useState<number | null>(null);
-    const [scores, setScores] = useState<Record<PlayerId, number | undefined>>({});
-    const [birdieFlags, setBirdieFlags] = useState<Record<PlayerId, boolean>>({});
-    const [pushCounts, setPushCounts] = useState<Record<PlayerId, number>>({});
-    const [teamAssignments, setTeamAssignments] = useState<Record<PlayerId, 'A' | 'B'>>({});
-    // ニアピンを取った人。undefined = 未選択, null = 該当なし
-    const [nearPinWinner, setNearPinWinner] = useState<PlayerId | null | undefined>(undefined);
-    // 入力 state がどのホールのものか。ホール移動直後の1レンダーは前ホールの値が残っているため、
-    // これが currentHole と一致するまでドラフト保存しない（前ホールの値が次ホールに引き継がれるのを防ぐ）
-    const [loadedHole, setLoadedHole] = useState<number | null>(null);
+    // 入力内容はストアだけが持つ。画面側に写しを持たないので、ホールを移動しても消えたり混ざったりしない
+    const input = resolveHoleInput(game, currentHole);
+    const { par, scores, pushCounts, teamAssignments, nearPinWinnerId: nearPinWinner } = input;
 
     const [isParDialogVisible, setIsParDialogVisible] = useState(false);
     const [isNameDialogVisible, setIsNameDialogVisible] = useState(false);
@@ -59,84 +58,10 @@ export const ScoreInputScreen = () => {
 
     useEffect(() => {
         bgScrollRef.current?.scrollTo({ y: 0, animated: true });
-        setLoadedHole(currentHole);
-        const savedHole = history.find(h => h.holeNumber === currentHole);
-
-        if (savedHole) {
-            setPar(savedHole.par);
-            const savedScores: Record<PlayerId, number | undefined> = {};
-            const savedBirdie: Record<PlayerId, boolean> = {};
-            const savedPush: Record<PlayerId, number> = {};
-            const savedAssignments: Record<PlayerId, 'A' | 'B'> = {};
-
-            Object.entries(savedHole.scores).forEach(([pid, val]) => {
-                savedScores[pid] = grossScoreOf(val);
-                savedBirdie[pid] = val.isBirdie;
-                savedPush[pid] = val.pushCount || 0;
-            });
-            savedHole.teamA_Ids.forEach(id => { savedAssignments[id] = 'A'; });
-            savedHole.teamB_Ids.forEach(id => { savedAssignments[id] = 'B'; });
-
-            setScores(savedScores);
-            setBirdieFlags(savedBirdie);
-            setPushCounts(savedPush);
-            setTeamAssignments(savedAssignments);
-            setNearPinWinner(savedHole.nearPinWinnerId);
-        } else {
-            const persistedDraft = useGameStore.getState().draftHole;
-            if (persistedDraft?.holeNumber === currentHole) {
-                setPar(persistedDraft.par);
-                setScores(persistedDraft.scores);
-                setBirdieFlags(persistedDraft.birdieFlags);
-                setPushCounts(persistedDraft.pushCounts);
-                setTeamAssignments(persistedDraft.teamAssignments);
-                setNearPinWinner(persistedDraft.nearPinWinnerId);
-                return;
-            }
-            setPar(null);
-            setScores({});
-            setBirdieFlags({});
-            setNearPinWinner(undefined);
-            const { teamA, teamB } = getRecommendedPairs(currentHole);
-            const newAssignments: Record<PlayerId, 'A' | 'B'> = {};
-            teamA.forEach(id => { newAssignments[id] = 'A'; });
-            teamB.forEach(id => { newAssignments[id] = 'B'; });
-            setTeamAssignments(newAssignments);
-
-            // ハーフ最終ホール（9番・18番）は残りプッシュを自動消費
-            if (currentHole === 9 || currentHole === 18) {
-                const autoPush: Record<PlayerId, number> = {};
-                players.forEach(p => {
-                    const remaining = getRemainingPushForPlayer(p.id);
-                    if (remaining > 0) autoPush[p.id] = remaining;
-                });
-                setPushCounts(autoPush);
-            } else {
-                setPushCounts({});
-            }
-        }
-        // players/getRemainingPushForPlayer は意図的に依存配列から除外している。
-        // players は名前編集などでも参照が変わるため、含めるとホール入力中に
-        // プレイヤー名を変更しただけでスコア入力がリセットされてしまう。
-        // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [currentHole, history, getRecommendedPairs]);
+    }, [currentHole]);
 
     useEffect(() => {
-        if (loadedHole !== currentHole) return;
-        if (Object.keys(teamAssignments).length === 0) return;
-        saveDraft({
-            holeNumber: currentHole,
-            par,
-            scores,
-            birdieFlags,
-            pushCounts,
-            teamAssignments,
-            nearPinWinnerId: nearPinWinner,
-        });
-    }, [currentHole, loadedHole, par, scores, birdieFlags, pushCounts, teamAssignments, nearPinWinner, saveDraft]);
-
-    useEffect(() => {
-        if (par === null) setIsParDialogVisible(true);
+        setIsParDialogVisible(par === null);
     }, [currentHole, par]);
 
     // ボギーくんは常に par+1（入力不可）。パー未入力なら空欄
@@ -157,7 +82,10 @@ export const ScoreInputScreen = () => {
     const isNearPinEntered = !isNearPinOnHole || nearPinWinner !== undefined;
     const canSubmit = isValidTeams && isScoresEntered && isNearPinEntered && par !== null;
     const isEditingExisting = history.some(h => h.holeNumber === currentHole);
-    const hasCurrentInput = par !== null || Object.keys(scores).length > 0 || Object.keys(pushCounts).length > 0;
+    const hasUnsavedEdit = isEditingExisting && drafts[currentHole] !== undefined;
+    const hasCurrentInput = Object.values(scores).some(score => score !== undefined)
+        || nearPinWinner !== undefined
+        || (drafts[currentHole] !== undefined && (input.isTeamManual !== false || input.isPushManual !== false));
     const holeSequence = useMemo(
         () => getRoundHoleSequence(startHole, settings.roundLength),
         [startHole, settings.roundLength],
@@ -170,6 +98,14 @@ export const ScoreInputScreen = () => {
     const willCompleteRound = holeSequence.every(hole =>
         hole === currentHole || history.some(result => result.holeNumber === hole),
     );
+    const previousResult = history.find(h => h.holeNumber === previousHole);
+    const missingHoles = skippedHoles(holeSequence, history).filter(hole => hole !== currentHole);
+    const resumeHole = isEditingExisting ? returnHole ?? nextUnrecordedHole(holeSequence, history, currentHole) : null;
+    const pushOverages = findPushOverages(
+        { history, sequence: holeSequence, settings },
+        realPlayers.map(p => p.id),
+    ).filter(overage => overage.holeNumber !== currentHole);
+    const playerNameOf = (id: PlayerId) => players.find(p => p.id === id)?.name ?? id;
     const nearPinCarryOver = nearPinCarryOverBefore({
         history,
         sequence: holeSequence,
@@ -212,20 +148,35 @@ export const ScoreInputScreen = () => {
     const liveMultiplier = livePreview.finalMultiplier;
 
     const handleScoreChange = (id: PlayerId, value: number | undefined) => {
-        setScores(prev => ({ ...prev, [id]: value }));
+        updateHoleInput(currentHole, { scores: { ...scores, [id]: value } });
     };
 
-    const handleBirdieToggle = (id: PlayerId, value: boolean) => {
-        setBirdieFlags(prev => ({ ...prev, [id]: value }));
+    /** 記録済みホールの未確定の変更は移動すると消えるため、確認してから移る */
+    const moveToHole = (hole: number) => {
+        if (!hasUnsavedEdit) {
+            goToHole(hole);
+            return;
+        }
+        confirmAction({
+            title: t('common.discardEditTitle', { hole: currentHole }),
+            message: t('common.discardEditMessage'),
+            okText: t('common.discard'),
+            cancelText: t('common.cancel'),
+            destructive: true,
+            onConfirm: () => goToHole(hole),
+        });
     };
 
     const cyclePush = (id: PlayerId) => {
         const current = pushCounts[id] || 0;
         const available = getRemainingPushForPlayer(id);
-        if (available <= 0) return;
+        if (available <= 0 && current === 0) return;
         const next = current >= available ? 0 : current + 1;
-        setPushCounts(prev => ({ ...prev, [id]: next }));
+        updateHoleInput(currentHole, { pushCounts: { ...pushCounts, [id]: next } });
     };
+
+    const describeOverage = ({ playerId, holeNumber, over }: PushOverage) =>
+        t('common.pushOverage', { name: playerNameOf(playerId), hole: holeNumber, count: over });
 
     const getInputWarning = (scoreInputs: Record<PlayerId, ScoreInput>): string | null => {
         const assignedIds = [...teamA.map(p => p.id), ...teamB.map(p => p.id)];
@@ -240,11 +191,17 @@ export const ScoreInputScreen = () => {
             return t('common.scoreCapWarning', { names: overCapPlayers.join(', ') });
         }
 
-        const overPushPlayers = players
-            .filter(p => (scoreInputs[p.id]?.pushCount ?? 0) > getRemainingPushForPlayer(p.id))
-            .map(p => p.name);
-        if (overPushPlayers.length > 0) {
-            return t('common.pushOverLimitWarning', { names: overPushPlayers.join(', ') });
+        // このホールの修正で、後のホールのプッシュが足りなくなる場合もここで知らせる
+        const overages = findPushOverages({
+            history: [
+                ...history.filter(h => h.holeNumber !== currentHole),
+                { holeNumber: currentHole, scores: scoreInputs },
+            ],
+            sequence: holeSequence,
+            settings,
+        }, realPlayers.map(p => p.id));
+        if (overages.length > 0) {
+            return t('common.pushOverLimitWarning', { names: overages.map(describeOverage).join(', ') });
         }
 
         return null;
@@ -326,7 +283,6 @@ export const ScoreInputScreen = () => {
     };
 
     const handleSaveGame = async () => {
-        saveDraft({ holeNumber: currentHole, par, scores, birdieFlags, pushCounts, teamAssignments, nearPinWinnerId: nearPinWinner });
         const result = await pauseCurrentRound();
         notify(t('common.roundPaused'), cloudStatusMessage(result), t('common.ok'), () => router.replace('/'));
     };
@@ -340,11 +296,8 @@ export const ScoreInputScreen = () => {
     const handleResetHole = () => {
         const confirmationLabel = isEditingExisting ? t('common.resetHole') : t('common.clearCurrentInput');
         const doReset = () => {
-            resetHole(currentHole);
-            setScores({});
-            setBirdieFlags({});
-            setPushCounts({});
-            setNearPinWinner(undefined);
+            if (isEditingExisting) resetHole(currentHole);
+            else clearHoleInput(currentHole);
         };
         confirmAction({
             title: `${confirmationLabel}?`,
@@ -382,17 +335,17 @@ export const ScoreInputScreen = () => {
                 canGoNext={nextHole !== null && isEditingExisting}
                 history={history}
                 holeNumbers={holeSequence}
-                onPrevHole={() => { if (previousHole !== null) goToHole(previousHole); }}
-                onNextHole={() => { if (nextHole !== null) goToHole(nextHole); }}
+                onPrevHole={() => { if (previousHole !== null) moveToHole(previousHole); }}
+                onNextHole={() => { if (nextHole !== null) moveToHole(nextHole); }}
                 onParPress={() => setIsParDialogVisible(true)}
                 onHelpPress={() => setIsHelpVisible(true)}
                 onHalfToggle={(half) => {
                     if (half === 'front') {
                         const lastFront = history.filter(h => h.holeNumber <= 9).sort((a, b) => b.holeNumber - a.holeNumber)[0];
-                        goToHole(lastFront ? Math.min(lastFront.holeNumber + 1, 9) : 1);
+                        moveToHole(lastFront ? Math.min(lastFront.holeNumber + 1, 9) : 1);
                     } else {
                         const lastBack = history.filter(h => h.holeNumber >= 10).sort((a, b) => b.holeNumber - a.holeNumber)[0];
-                        goToHole(lastBack ? Math.min(lastBack.holeNumber + 1, 18) : 10);
+                        moveToHole(lastBack ? Math.min(lastBack.holeNumber + 1, 18) : 10);
                     }
                 }}
             />
@@ -405,6 +358,19 @@ export const ScoreInputScreen = () => {
                         contentContainerStyle={styles.scrollContent}
                         keyboardShouldPersistTaps="handled"
                     >
+                        {missingHoles.length > 0 && (
+                            <RoundNotice
+                                text={t('common.missingHoles', { holes: missingHoles.join(', ') })}
+                                onPress={() => moveToHole(missingHoles[0])}
+                            />
+                        )}
+                        {pushOverages.length > 0 && (
+                            <RoundNotice
+                                text={t('common.pushOverageNotice', { detail: pushOverages.map(describeOverage).join(', ') })}
+                                onPress={() => moveToHole(pushOverages[0].holeNumber)}
+                            />
+                        )}
+
                         {/* Team A セクション */}
                         <View style={styles.sectionHeader}>
                             <View style={[styles.sectionDot, { backgroundColor: C.greenPrimary }]} />
@@ -417,13 +383,11 @@ export const ScoreInputScreen = () => {
                                     player={p}
                                     team="A"
                                     score={effectiveScores[p.id]}
-                                    isBirdie={birdieFlags[p.id] ?? false}
                                     pushCount={pushCounts[p.id] ?? 0}
                                     par={par}
                                     totalScore={getPlayerTotalScore(p.id)}
                                     remainingPush={getRemainingPushForPlayer(p.id)}
                                     onScoreChange={handleScoreChange}
-                                    onBirdieToggle={handleBirdieToggle}
                                     onPushCycle={cyclePush}
                                     onTeamToggle={(id, val) => setPendingTeamChange({ id, newTeam: val })}
                                     onNamePress={openNameEditor}
@@ -444,13 +408,11 @@ export const ScoreInputScreen = () => {
                                     player={p}
                                     team="B"
                                     score={effectiveScores[p.id]}
-                                    isBirdie={birdieFlags[p.id] ?? false}
                                     pushCount={pushCounts[p.id] ?? 0}
                                     par={par}
                                     totalScore={getPlayerTotalScore(p.id)}
                                     remainingPush={getRemainingPushForPlayer(p.id)}
                                     onScoreChange={handleScoreChange}
-                                    onBirdieToggle={handleBirdieToggle}
                                     onPushCycle={cyclePush}
                                     onTeamToggle={(id, val) => setPendingTeamChange({ id, newTeam: val })}
                                     onNamePress={openNameEditor}
@@ -458,6 +420,16 @@ export const ScoreInputScreen = () => {
                                 />
                             ))}
                         </View>
+
+                        <PairingReason
+                            holeNumber={currentHole}
+                            players={players}
+                            ranking={recommendedRanking(game, currentHole)}
+                            previous={previousResult}
+                            basis={settings.rankingBasis}
+                            isRecorded={isEditingExisting}
+                            isManual={input.isTeamManual !== false}
+                        />
 
                         {!isValidTeams && (
                             <Text style={styles.errorText}>{t('common.teamAssignmentError')}</Text>
@@ -469,7 +441,7 @@ export const ScoreInputScreen = () => {
                                 selected={nearPinWinner}
                                 nearPinRate={settings.nearPinRate}
                                 carryOver={nearPinCarryOver}
-                                onSelect={setNearPinWinner}
+                                onSelect={winner => updateHoleInput(currentHole, { nearPinWinnerId: winner })}
                             />
                         )}
 
@@ -481,6 +453,11 @@ export const ScoreInputScreen = () => {
                     </ScrollView>
 
                     <View style={styles.bottomContainer}>
+                        {resumeHole !== null && (
+                            <TouchableOpacity onPress={() => moveToHole(resumeHole)} style={styles.returnBtn}>
+                                <Text style={styles.returnBtnText}>{t('common.returnToHole', { hole: resumeHole })}</Text>
+                            </TouchableOpacity>
+                        )}
                         {(isEditingExisting || hasCurrentInput) && (
                             <TouchableOpacity onPress={handleResetHole} style={styles.resetBtn}>
                                 <Text style={styles.resetBtnText}>
@@ -517,7 +494,8 @@ export const ScoreInputScreen = () => {
 
             <ParSelectDialog
                 visible={isParDialogVisible}
-                onSelect={p => { setPar(p); setIsParDialogVisible(false); }}
+                onDismiss={() => setIsParDialogVisible(false)}
+                onSelect={value => { updateHoleInput(currentHole, { par: value }); setIsParDialogVisible(false); }}
             />
 
             <ResultSummaryDialog
@@ -586,7 +564,9 @@ export const ScoreInputScreen = () => {
                         <Button onPress={() => setPendingTeamChange(null)}>{t('common.cancel')}</Button>
                         <Button onPress={() => {
                             if (pendingTeamChange) {
-                                setTeamAssignments(prev => ({ ...prev, [pendingTeamChange.id]: pendingTeamChange.newTeam }));
+                                updateHoleInput(currentHole, {
+                                    teamAssignments: { ...teamAssignments, [pendingTeamChange.id]: pendingTeamChange.newTeam },
+                                });
                             }
                             setPendingTeamChange(null);
                         }}>{t('common.ok')}</Button>
@@ -634,6 +614,15 @@ const styles = StyleSheet.create({
         flexDirection: 'row',
         gap: 10,
     },
+    returnBtn: {
+        height: 38,
+        borderRadius: 6,
+        borderWidth: 1,
+        borderColor: C.greenPrimary,
+        alignItems: 'center',
+        justifyContent: 'center',
+    },
+    returnBtnText: { fontSize: 13, color: C.greenDeep, fontWeight: '600' },
     resetBtn: {
         height: 38,
         borderRadius: 6,

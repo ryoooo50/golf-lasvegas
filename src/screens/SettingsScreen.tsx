@@ -5,6 +5,7 @@ import { Alert, Platform, ScrollView, StyleSheet, View } from 'react-native';
 import { Button, Text, TextInput } from 'react-native-paper';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { NearPinRateSelector } from '../components/shared/NearPinRateSelector';
+import { RankingBasisSelector } from '../components/shared/RankingBasisSelector';
 import { ScreenHeader } from '../components/shared/ScreenHeader';
 import { C } from '../theme/colors';
 import { useAuthStore } from '../store/authStore';
@@ -31,6 +32,7 @@ export const SettingsScreen = () => {
 
     const [editRate, setEditRate] = useState(settings.rate.toString());
     const [nearPinRate, setNearPinRate] = useState(settings.nearPinRate ?? 0);
+    const [rankingBasis, setRankingBasis] = useState(settings.rankingBasis ?? 'net');
     const [courseName, setCourseName] = useState(settings.courseName);
     const [playedAt, setPlayedAt] = useState(settings.playedAt);
     const [memo, setMemo] = useState(settings.memo);
@@ -42,6 +44,7 @@ export const SettingsScreen = () => {
         updateSettings({
             rate: parseInt(editRate, 10) || settings.rate,
             nearPinRate,
+            rankingBasis,
             courseName,
             playedAt,
             memo,
@@ -142,6 +145,7 @@ export const SettingsScreen = () => {
 
                 <View style={styles.nearPinBlock}>
                     <NearPinRateSelector value={nearPinRate} onChange={setNearPinRate} />
+                    <RankingBasisSelector value={rankingBasis} onChange={setRankingBasis} />
                 </View>
 
                 <Stepper label={t('setup.pushLimitLabel')} value={pushLimit} onChange={setPushLimit} />

@@ -46,6 +46,8 @@ create table if not exists rounds (
 create index if not exists rounds_user_id_created_at_idx on rounds (user_id, created_at desc);
 -- ニアピン1回・1人あたりの額（円）。0 = ニアピンなし
 alter table rounds add column if not exists near_pin_rate integer not null default 0;
+-- 次のホールの順番決めに使うスコア。net = ハンデを引いた後, gross = 実際の打数
+alter table rounds add column if not exists ranking_basis text not null default 'net' check (ranking_basis in ('net', 'gross'));
 
 create or replace function update_updated_at()
 returns trigger as $$

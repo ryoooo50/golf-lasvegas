@@ -45,7 +45,10 @@ export const HistoryScreen = () => {
     const visibleSharedRounds = useMemo(() => sharedRounds.filter(matchesFilters), [matchesFilters, sharedRounds]);
 
     useEffect(() => {
-        if (user) void useSharedRoundsStore.getState().loadSharedRounds(user.id);
+        if (!user) return;
+        // 他の端末での変更を反映する
+        void useGameStore.getState().loadCloudRounds();
+        void useSharedRoundsStore.getState().loadSharedRounds(user.id);
     }, [user]);
 
     const handleResume = (roundId: string) => {

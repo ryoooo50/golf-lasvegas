@@ -43,6 +43,7 @@ export function toRoundResult(saved: SavedRound, defaultSettings: GameState['set
             pushRecoveryOnBirdie: saved.push_recovery_on_birdie,
             pushRecoveryOnEagle: saved.push_recovery_on_eagle,
             nearPinRate: saved.near_pin_rate ?? 0,
+            rankingBasis: saved.ranking_basis ?? 'net',
             roundLength: saved.round_length ?? 18,
             courseName: saved.course_name ?? '',
             playedAt: saved.played_at ?? '',

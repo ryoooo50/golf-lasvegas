@@ -1,6 +1,8 @@
 export type PlayerId = string;
 export type RoundStatus = 'paused' | 'completed';
 export type RoundLength = 9 | 18;
+// 次のホールの順番決めに使うスコア。net = ハンデを引いた後, gross = 実際の打数
+export type RankingBasis = 'net' | 'gross';
 
 // ─── スコア判定型 ──────────────────────────────────────────────────
 // 'eagle' はイーグル以下（アルバトロス・ホールインワン含む）をすべて含む
@@ -104,10 +106,14 @@ export interface HoleDraft {
   holeNumber: number;
   par: number | null;
   scores: Record<PlayerId, number | undefined>;
-  birdieFlags: Record<PlayerId, boolean>;
+  birdieFlags: Record<PlayerId, boolean>; // 未使用。旧バージョンが読む保存データの形を保つために残す
   pushCounts: Record<PlayerId, number>;
   teamAssignments: Record<PlayerId, 'A' | 'B'>;
   nearPinWinnerId?: PlayerId | null; // undefined = 未選択, null = 該当なし
+  // 手で変えたか。false なら履歴から毎回求める。undefined は旧バージョンの下書き
+  isTeamManual?: boolean;
+  isPushManual?: boolean;
+  otherDrafts?: HoleDraft[]; // 保存時のみ。表示中以外の入力途中ホール
 }
 
 // ─── ホールデータ（新アーキテクチャ用） ───────────────────────────
@@ -161,7 +167,10 @@ export interface GameState {
   history: HoleResult[];
   gameStatus: 'menu' | 'playing' | 'finished';
   startHole: 1 | 10;
-  draftHole: HoleDraft | null;
+  // 入力途中のホール（ホール番号 → 入力内容）。別のホールへ移動しても残す
+  drafts: Record<number, HoleDraft>;
+  // 記録済みホールを見に行く前にいた、入力途中のホール。修正後にここへ戻る
+  returnHole: number | null;
   activeRoundId: string | null;
 
   // 設定
@@ -178,6 +187,7 @@ export interface GameState {
     pushRecoveryOnBirdie: number; // バーディーで復活するプッシュ権利数（0で無効、デフォルト1）
     pushRecoveryOnEagle: number;  // イーグル以下で復活するプッシュ権利数（0で無効、デフォルト2）
     nearPinRate: number;          // ニアピン1回・1人あたりの額（円）。0 = ニアピンなし
+    rankingBasis: RankingBasis;   // 順番決めに使うスコア（デフォルト net）
   };
 
   // Saved Rounds
@@ -188,17 +198,8 @@ export interface GameState {
   // 次のホールに持ち越されている倍率（初期値1, 引き分け発生で x2, x4...）
   nextHoleMultiplier: number;
 
-  // ─── 動的ローテーション・プッシュ管理（新フィールド） ────────
   // 現在のP1〜P4順（プレイヤーIDリスト）。毎ホール後に再ランク付けされる。
   playerRanking: PlayerId[];
-  // プレイヤーID → 使用済みプッシュ回数（ハーフ（1〜9 or 10〜18）ごとにリセット）
-  pushUsed: Record<PlayerId, number>;
-  // プレイヤーID → バーディー復活による追加プッシュ権利
-  pushBonus: Record<PlayerId, number>;
-  // プレイヤーID → 前半（ホール1〜9）の確定済みプッシュ使用回数（ホール9完了後に確定）
-  pushUsedFront9: Record<PlayerId, number>;
-  // プレイヤーID → 前半のバーディーボーナス（同上）
-  pushBonusFront9: Record<PlayerId, number>;
   // クラウド保存時の Supabase ラウンド ID（ゲスト時は null）
   cloudRoundId: string | null;
 }
@@ -218,6 +219,7 @@ export interface PendingCloudSave {
     push_recovery_on_birdie: number;
     push_recovery_on_eagle: number;
     near_pin_rate?: number;
+    ranking_basis?: RankingBasis;
     holes: unknown;
     total_points: Record<string, number>;
     status: RoundStatus;

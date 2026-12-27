@@ -29,10 +29,10 @@ export const ResultSummaryDialog: React.FC<ResultSummaryDialogProps> = ({
     const winnerLabel = teamA.combinedFinal < teamB.combinedFinal ? teamALabel : teamBLabel;
 
     const multiplierParts: string[] = [];
-    if (pushMultiplier > 0) multiplierParts.push(`Push ${pushMultiplier}`);
-    if (carryOverMultiplier > 0) multiplierParts.push(`CO ${carryOverMultiplier}`);
-    if (eagleMultiplier > 0) multiplierParts.push(`Eagle ${eagleMultiplier}`);
-    const multiplierDetail = multiplierParts.length > 0 ? ` (${multiplierParts.join(' + ')})` : '';
+    if (pushMultiplier > 0) multiplierParts.push(t('common.pushMult', { n: pushMultiplier }));
+    if (carryOverMultiplier > 0) multiplierParts.push(t('common.carryMult', { n: carryOverMultiplier }));
+    if (eagleMultiplier > 0) multiplierParts.push(`${t('common.eagleOrBetter')} +${eagleMultiplier}`);
+    const multiplierDetail = multiplierParts.length > 0 ? ` (${multiplierParts.join(' ')})` : '';
 
     const renderTeam = (bd: TeamScoreBreakdown, ids: [PlayerId, PlayerId], label: string) => (
         <View style={styles.teamRow}>

@@ -181,6 +181,15 @@ describe('calculateHoleResult', () => {
         expect(result.nextHoleMultiplier).toBe(6);
     });
 
+    test('引き分けなら、プッシュ・持ち越し・イーグルの倍率をすべて持ち越して+2する', () => {
+        const scores = createScores(2, 5, 2, 5, false, false, false, false, 2, true, false, true, false);
+        const result = calculateHoleResult({ holeNumber: 2, par: 4, scores, teamA_Ids, teamB_Ids, currentCarryOverLevel: 1 });
+
+        // 2プッシュ(4) + 持ち越し1回(2) + イーグル2人(4) + 2
+        expect(result.isDraw).toBe(true);
+        expect(result.nextHoleMultiplier).toBe(12);
+    });
+
     test('勝敗確定後: キャリーオーバーは×1にリセット（COLevel=0→nextHoleMultiplier=1）', () => {
         const scores = createScores(4, 5, 5, 6);
         const result = calculateHoleResult({ holeNumber: 2, par: 4, scores, teamA_Ids, teamB_Ids, currentCarryOverLevel: 2 });

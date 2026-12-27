@@ -6,14 +6,16 @@ import { Button, Dialog, Portal } from 'react-native-paper';
 interface ParSelectDialogProps {
     visible: boolean;
     onSelect: (par: 3 | 4 | 5) => void;
+    /** 選ばずに閉じる（前のホールを見に行けるようにする） */
+    onDismiss: () => void;
 }
 
-export const ParSelectDialog: React.FC<ParSelectDialogProps> = ({ visible, onSelect }) => {
+export const ParSelectDialog: React.FC<ParSelectDialogProps> = ({ visible, onSelect, onDismiss }) => {
     const { t } = useTranslation();
 
     return (
         <Portal>
-            <Dialog visible={visible} dismissable={false}>
+            <Dialog visible={visible} onDismiss={onDismiss}>
                 <Dialog.Title style={{ textAlign: 'center' }}>{t('common.selectPar')}</Dialog.Title>
                 <Dialog.Content>
                     <View style={{ flexDirection: 'row', justifyContent: 'center', gap: 10 }}>

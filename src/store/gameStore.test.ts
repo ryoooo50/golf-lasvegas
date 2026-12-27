@@ -5,6 +5,7 @@ import {
     findSoloPlayer,
 } from '../utils/threePlayerMode';
 import { PlayerId, ScoreInput } from '../types';
+import { resolveHoleInput } from '../utils/holeInput';
 import { getRoundHoleSequence, useGameStore } from './gameStore';
 
 jest.mock('@react-native-async-storage/async-storage', () => ({
@@ -92,14 +93,7 @@ describe('round lifecycle', () => {
     });
 
     test('pauses before any hole is completed and keeps the current draft', async () => {
-        useGameStore.getState().saveDraft({
-            holeNumber: 1,
-            par: 4,
-            scores: { p1: 4 },
-            birdieFlags: {},
-            pushCounts: {},
-            teamAssignments: { p1: 'A', p2: 'A', p3: 'B', p4: 'B' },
-        });
+        useGameStore.getState().updateHoleInput(1, { par: 4, scores: { p1: 4 } });
 
         const result = await useGameStore.getState().pauseCurrentRound();
         const state = useGameStore.getState();
@@ -298,7 +292,6 @@ describe('push limits by half', () => {
         useGameStore.getState().resetGame();
         useGameStore.getState().resumeRound('round_1');
 
-        expect(useGameStore.getState().pushUsedFront9.p1).toBe(2);
         expect(useGameStore.getState().getRemainingPushForPlayer('p1')).toBe(2);
     });
 });
@@ -604,5 +597,125 @@ describe('near pin', () => {
         const result = await useGameStore.getState().saveCurrentRound('paused');
 
         expect(useGameStore.getState().savedRounds.find(r => r.id === result.roundId)?.settings.nearPinRate).toBe(500);
+    });
+});
+
+describe('hole input and navigation', () => {
+    const state = () => useGameStore.getState();
+    const input = (holeNumber: number) => resolveHoleInput(state(), holeNumber);
+
+    beforeEach(() => {
+        startFreshGame();
+    });
+
+    test('keeps the input of an unfinished hole while looking at another hole', () => {
+        completeTestHole(1);
+        state().updateHoleInput(2, { par: 5, scores: { p1: 6, p2: 5 } });
+        state().goToHole(1);
+        state().goToHole(2);
+        expect(input(2)).toMatchObject({ par: 5, scores: { p1: 6, p2: 5 } });
+    });
+
+    test('keeps every unfinished hole through pause and resume', async () => {
+        state().updateHoleInput(1, { par: 3 });
+        state().goToHole(10);
+        state().updateHoleInput(10, { par: 5 });
+        const { roundId } = await state().pauseCurrentRound();
+        state().resetGame();
+        state().resumeRound(roundId!);
+        expect(state().currentHole).toBe(10);
+        expect(input(10).par).toBe(5);
+        expect(input(1).par).toBe(3);
+    });
+
+    test('returns to the hole in progress after correcting an earlier hole', () => {
+        for (let n = 1; n <= 11; n += 1) completeTestHole(n);
+        expect(state().currentHole).toBe(12);
+        state().goToHole(4);
+        state().goToHole(3);
+        completeTestHole(3, { p1: { score: 8 } });
+        expect(state().currentHole).toBe(12);
+    });
+
+    test('moves to a skipped hole instead of stopping at the last hole', () => {
+        completeTestHole(1);
+        state().goToHole(3);
+        for (let n = 3; n <= 18; n += 1) completeTestHole(n);
+        expect(state().gameStatus).toBe('playing');
+        expect(state().currentHole).toBe(2);
+        completeTestHole(2);
+        expect(state().gameStatus).toBe('finished');
+    });
+
+    test('clears the current input but keeps the par', () => {
+        state().updateHoleInput(1, { par: 4, scores: { p1: 5 }, pushCounts: { p1: 1 } });
+        state().clearHoleInput(1);
+        expect(input(1)).toMatchObject({ par: 4, scores: {}, pushCounts: {} });
+    });
+
+    test('drops unsaved changes of a recorded hole when leaving it', () => {
+        completeTestHole(1);
+        state().goToHole(1);
+        state().updateHoleInput(1, { scores: { p1: 9 } });
+        state().goToHole(2);
+        expect(input(1).scores.p1).toBe(4);
+    });
+
+    test('re-forms teams of an unfinished hole after a correction unless changed by hand', () => {
+        const swapped = { p1: 'A', p2: 'B', p3: 'B', p4: 'A' } as const;
+        const scores = { p1: { score: 7 }, p2: { score: 6 }, p3: { score: 5 }, p4: { score: 4 } };
+
+        completeTestHole(1);
+        state().updateHoleInput(2, { par: 4 });
+        expect(input(2).teamAssignments).toEqual({ p1: 'A', p3: 'A', p2: 'B', p4: 'B' });
+        state().goToHole(1);
+        completeTestHole(1, scores);
+        // 順位 p4, p3, p2, p1 → 1・3番手 対 2・4番手
+        expect(input(2).teamAssignments).toEqual({ p4: 'A', p2: 'A', p3: 'B', p1: 'B' });
+
+        state().updateHoleInput(2, { teamAssignments: { ...swapped } });
+        state().goToHole(1);
+        completeTestHole(1);
+        expect(input(2).teamAssignments).toEqual(swapped);
+    });
+
+    test('fills in the remaining pushes on hole 9 until changed by hand', () => {
+        completeTestHole(1, { p1: { pushCount: 1 } });
+        state().goToHole(9);
+        expect(input(9).pushCounts).toEqual({ p1: 1, p2: 2, p3: 2, p4: 2 });
+        state().updateHoleInput(9, { pushCounts: { p1: 0 } });
+        expect(input(9).pushCounts).toEqual({ p1: 0 });
+    });
+
+    test('uses net or gross strokes for the order depending on the setting', () => {
+        // p4 は実打数5・ハンデ後3
+        completeTestHole(1, { p4: { score: 3, grossScore: 5 } });
+        expect(state().getRecommendedPairs(2).teamA[0]).toBe('p4');
+        state().updateSettings({ rankingBasis: 'gross' });
+        expect(state().getRecommendedPairs(2)).toEqual({ teamA: ['p1', 'p3'], teamB: ['p2', 'p4'] });
+    });
+});
+
+describe('starting a round after a 3-player round', () => {
+    const names = (list: string[]) => list.map(name => ({ name }));
+    const start = (playerCount: 3 | 4, setups?: { name: string }[]) => {
+        useGameStore.getState().updateSettings({ playerCount });
+        useGameStore.getState().startGame(1, setups);
+        return useGameStore.getState().players;
+    };
+
+    test('registers all four players with the entered names', () => {
+        startFreshGame();
+        expect(start(3, names(['A', 'B', 'C'])).map(p => p.id)).toEqual(['p1', 'p2', 'p3', BOGEY_KUN_ID]);
+        const players = start(4, names(['A', 'B', 'C', 'D']));
+        expect(players.map(p => [p.id, p.name, p.type])).toEqual([
+            ['p1', 'A', 'real'], ['p2', 'B', 'real'], ['p3', 'C', 'real'], ['p4', 'D', 'real'],
+        ]);
+    });
+
+    test('fills the missing player even without setups', () => {
+        startFreshGame();
+        start(3);
+        expect(start(4).map(p => p.id)).toEqual(['p1', 'p2', 'p3', 'p4']);
     });
 });
