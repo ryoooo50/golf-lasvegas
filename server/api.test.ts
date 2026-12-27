@@ -103,6 +103,24 @@ describe('api', { skip: !process.env.DATABASE_URL }, () => {
         assert.match((await response.json()).code, /^USER_ALREADY_EXISTS/);
     });
 
+    test('ranking_basis is saved, defaults to net, and rejects unknown values', async () => {
+        const saved = async (id: string) => {
+            const { rounds } = await (await roundsRequest('GET', bob)).json();
+            return rounds.find((round: { id: string }) => round.id === id).ranking_basis;
+        };
+        // 旧バージョンのアプリは ranking_basis を送らない
+        const created = await roundsRequest('POST', bob, { body: ROUND });
+        assert.ok(created.ok, await created.clone().text());
+        const { id } = await created.json();
+        assert.equal(await saved(id), 'net');
+
+        assert.ok((await roundsRequest('PATCH', bob, { id, body: { ranking_basis: 'gross' } })).ok);
+        assert.equal(await saved(id), 'gross');
+
+        assert.equal((await roundsRequest('PATCH', bob, { id, body: { ranking_basis: 'other' } })).status, 400);
+        assert.ok((await roundsRequest('DELETE', bob, { id })).ok);
+    });
+
     test('short password is rejected', async () => {
         const response = await authRequest('sign-up/email', { email: `short-${RUN_ID}@example.com`, password: 'short', name: 'x' });
         assert.equal(response.status, 400);
