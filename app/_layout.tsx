@@ -1,9 +1,11 @@
 import { DefaultTheme, ThemeProvider } from '@react-navigation/native';
 import { Stack } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
+import { useEffect } from 'react';
 import { PaperProvider } from 'react-native-paper';
 import 'react-native-reanimated';
 
+import { registerServiceWorker } from '../src/lib/registerServiceWorker';
 import { paperTheme } from '../src/theme/paperTheme';
 
 export const unstable_settings = {
@@ -11,6 +13,8 @@ export const unstable_settings = {
 };
 
 export default function RootLayout() {
+  useEffect(() => registerServiceWorker(), []);
+
   return (
     <PaperProvider theme={paperTheme}>
       <ThemeProvider value={DefaultTheme}>
